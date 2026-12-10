@@ -104,6 +104,35 @@ fn a2a_dedup_key(member_uuid: &str, content: &str) -> String {
   format!("{member_uuid}:{normalized}")
 }
 
+/// Perintah stop chat bebas dari Salim-sama: isi pesan persis "stop"
+/// atau "berhenti" (tidak peka huruf besar/kecil, spasi tepi diabaikan).
+fn is_chat_stop_command(content: &str) -> bool {
+  let clean = content.trim();
+  clean.eq_ignore_ascii_case("stop") || clean.eq_ignore_ascii_case("berhenti")
+}
+
+/// Loop chat hanya lanjut bila generasinya masih generasi aktif dan
+/// belum diminta berhenti. Pesan baru menaikkan generasi (loop lama
+/// gugur), tombol Stop/pesan "stop" menaikkan generasi sekaligus
+/// menandai stop diminta.
+fn chat_loop_should_continue(
+  loop_generation: u64,
+  active_generation: u64,
+  stop_requested: bool,
+) -> bool {
+  loop_generation == active_generation && !stop_requested
+}
+
+/// Agent berikutnya dalam loop dua agent: anggota lain dari pembicara
+/// terakhir, menurut urutan anggota grup. None bila tidak ada lawan
+/// bicara yang tersedia.
+fn next_chat_loop_agent<'a>(
+  members: &'a [AccountKey],
+  current: &AccountKey,
+) -> Option<&'a AccountKey> {
+  members.iter().find(|m| *m != current)
+}
+
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
 const REVIEW_FALLBACK_CHAR_LIMIT: usize = 4500;
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -5206,6 +5235,15 @@ pub struct ManagerSnapshot {
   pub notes: Vec<NoteRecord>,
   #[serde(default)]
   pub self_hosted_sync_status: crate::self_hosted_sync::SelfHostedSyncStatus,
+  /// Loop chat bebas Abigaiil↔Muse sedang berjalan (tombol Stop tampil).
+  #[serde(default)]
+  pub chat_loop_running: bool,
+  /// Stop sudah diminta; giliran yang sedang berjalan diselesaikan dulu.
+  #[serde(default)]
+  pub chat_loop_stop_requested: bool,
+  /// Status loop terakhir untuk ditampilkan di UI.
+  #[serde(default)]
+  pub chat_loop_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5478,6 +5516,12 @@ struct InnerState {
   pending_open_urls: HashMap<AccountKey, String>,
   protocol_capture_enabled: bool,
   self_hosted_sync_status: crate::self_hosted_sync::SelfHostedSyncStatus,
+  /// Generasi loop chat bebas aktif; naik tiap pesan baru/stop agar
+  /// loop lama gugur tanpa mengirim giliran baru.
+  chat_loop_generation: u64,
+  chat_loop_running: bool,
+  chat_loop_stop_requested: bool,
+  chat_loop_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6054,6 +6098,10 @@ impl SessionManager {
         pending_open_urls: HashMap::new(),
         protocol_capture_enabled: false,
         self_hosted_sync_status: Default::default(),
+        chat_loop_generation: 0,
+        chat_loop_running: false,
+        chat_loop_stop_requested: false,
+        chat_loop_status: None,
       }),
     }
   }
@@ -6760,6 +6808,9 @@ impl SessionManager {
       prompt_templates: locked.store.prompt_templates.clone(),
       notes: locked.store.notes.clone(),
       self_hosted_sync_status: locked.self_hosted_sync_status.clone(),
+      chat_loop_running: locked.chat_loop_running,
+      chat_loop_stop_requested: locked.chat_loop_stop_requested,
+      chat_loop_status: locked.chat_loop_status.clone(),
     }
   }
 
@@ -26421,7 +26472,11 @@ impl SessionManager {
         .unwrap_or("我")
         .to_string();
 
-      let (snap, user_msg_id, workflow_mode, dispatch_jobs) = {
+      // "stop"/"berhenti" persis dari Salim-sama menghentikan loop chat
+      // bebas; bukan pesan untuk agent.
+      let is_stop_command =
+        sender_name_override.is_none() && atts.is_empty() && is_chat_stop_command(&trimmed);
+      let (snap, user_msg_id, workflow_mode, dispatch_jobs, loop_generation) = {
         let mut locked = self.inner.lock().await;
         if !locked.conflicts.is_empty() {
           return Err("存在 UUID 归属冲突，请先处理冲突后再发消息".to_string());
@@ -26434,7 +26489,7 @@ impl SessionManager {
           .ok_or_else(|| "未找到对应的群聊".to_string())?;
 
         let eligible_members = Self::collect_group_eligible_members_locked(&locked, g_idx);
-        if eligible_members.is_empty() {
+        if eligible_members.is_empty() && !is_stop_command {
           return Err("没有可接收消息的可用成员（请检查成员登录或配置状态）".to_string());
         }
 
@@ -26460,16 +26515,20 @@ impl SessionManager {
           || target_members.as_ref().is_some_and(|v| !v.is_empty())
           || auto_channels.as_ref().is_some_and(|v| !v.is_empty())
           || trimmed.contains('@');
-        let target_accounts = Self::resolve_group_dispatch_targets_locked(
-          &mut locked,
-          &group_id,
-          &trimmed,
-          &eligible_members,
-          target_members,
-          auto_channels,
-          reply_bubble.as_ref().map(|(k, _, _)| k.clone()),
-          ts,
-        )?;
+        let mut target_accounts = if is_stop_command {
+          Vec::new()
+        } else {
+          Self::resolve_group_dispatch_targets_locked(
+            &mut locked,
+            &group_id,
+            &trimmed,
+            &eligible_members,
+            target_members,
+            auto_channels,
+            reply_bubble.as_ref().map(|(k, _, _)| k.clone()),
+            ts,
+          )?
+        };
 
         let user_media = if atts.is_empty() {
           Vec::new()
@@ -26477,6 +26536,32 @@ impl SessionManager {
           Self::cache_user_upload_attachments(&locked.app_data_dir, &atts)?
         };
         let workflow_mode = locked.store.group_chats[g_idx].workflow_mode;
+        // Loop chat bebas dikendalikan sistem, bukan @mention di balasan
+        // agent: pesan baru memulai generasi loop baru (loop lama gugur
+        // setelah giliran berjalannya selesai), stop menggugurkan loop
+        // aktif. Hanya pembicara pertama yang diantrekan di sini;
+        // giliran berikutnya dibuat loop bergantian Abigaiil↔Muse.
+        let loop_generation = if is_stop_command {
+          locked.chat_loop_generation = locked.chat_loop_generation.wrapping_add(1);
+          locked.chat_loop_stop_requested = true;
+          locked.chat_loop_status = Some(if locked.chat_loop_running {
+            "Berhenti setelah giliran ini selesai…".to_string()
+          } else {
+            locked.chat_loop_running = false;
+            "Chat dihentikan.".to_string()
+          });
+          None
+        } else if workflow_mode == GroupWorkflowMode::FreeDiscussion {
+          locked.chat_loop_generation = locked.chat_loop_generation.wrapping_add(1);
+          locked.chat_loop_running = true;
+          locked.chat_loop_stop_requested = false;
+          locked.chat_loop_status =
+            Some("Chat berjalan bergantian sampai dihentikan.".to_string());
+          target_accounts.truncate(1);
+          Some(locked.chat_loop_generation)
+        } else {
+          None
+        };
         let user_id = Uuid::new_v4().hyphenated().to_string();
         let target_keys: Vec<AccountKey> =
           target_accounts.iter().map(|(k, _, _)| k.clone()).collect();
@@ -26507,6 +26592,26 @@ impl SessionManager {
         }
         let sync_user_msg = Self::sanitize_sync_message_for_event(&user_msg);
         locked.store.group_chats[g_idx].messages.push(user_msg);
+        if is_stop_command && !locked.chat_loop_running {
+          locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+            id: Uuid::new_v4().hyphenated().to_string(),
+            role: "assistant".to_string(),
+            sender: None,
+            sender_name: "Mite".to_string(),
+            content: "Chat dihentikan. Kirim pesan baru untuk memulai lagi.".to_string(),
+            created_at_ms: ts + 1,
+            status: GroupReplyStatus::Done,
+            targets: Vec::new(),
+            error: None,
+            stage_label: Some("Chat berhenti".to_string()),
+            hop_depth: 0,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            pending_approval: None,
+            remote_id: None,
+            note_actions: Vec::new(),
+          });
+        }
 
         let total_targets = target_accounts.len();
         let mut jobs = Vec::with_capacity(total_targets);
@@ -26570,6 +26675,7 @@ impl SessionManager {
           user_id,
           workflow_mode,
           jobs,
+          loop_generation,
         )
       };
 
@@ -26606,7 +26712,27 @@ impl SessionManager {
                 )
                 .await;
             }
-            GroupWorkflowMode::A2aRelay | GroupWorkflowMode::FreeDiscussion => {
+            GroupWorkflowMode::FreeDiscussion => {
+              // Loop sistem Abigaiil↔Muse tanpa batas giliran dan tanpa
+              // bergantung @mention di balasan agent; berhenti hanya
+              // oleh stop/pesan baru Salim-sama atau error/kosong.
+              if let (Some(generation), Some((_, first_key, first_msg_id, _, _))) =
+                (loop_generation, dispatch_jobs.into_iter().next())
+              {
+                mgr
+                  .run_chat_bebas_loop(
+                    app_handle,
+                    gid,
+                    uid,
+                    raw_content,
+                    first_key,
+                    first_msg_id,
+                    generation,
+                  )
+                  .await;
+              }
+            }
+            GroupWorkflowMode::A2aRelay => {
               let initial_visited: Vec<AccountKey> =
                 dispatch_jobs.iter().map(|(_, k, _, _, _)| k.clone()).collect();
               let relay_budget = Arc::new(AtomicUsize::new(0));
@@ -28298,7 +28424,7 @@ impl SessionManager {
         .join(", ");
       let coordinator_note = "";
       user_sections.push(format!(
-        "[Aturan Diskusi Bebas]\nIni ruang chat bebas Abigaiil dan Muse: boleh berpendapat, tidak setuju, berdebat, bahkan bercanda secukupnya. Jawaban berjalan serial, tidak berbarengan, supaya nyambung dengan balasan sebelumnya. Urutan dan jumlah balasan bebas; boleh membalas lebih dari satu kali bila perlu.{coordinator_note} Bila ingin anggota lain menanggapi, cantumkan @nama lengkapnya (pilihan: {other_names}); @nama yang kamu tulis menang atas panggilan semua anggota, dan nama setelah @ jangan dihilangkan. Bila hasil sudah tercapai, nyatakan hasilnya dengan jelas dan jangan memanggil anggota lain lagi. Rangkuman penutup tidak boleh menutup sebelum semua yang ditugasi benar-benar mengirim atau dinyatakan nyangkut menurut aturan 2 menit; bila masih ada yang belum mengirim, sebut siapa yang ditunggu dan jangan tutup."
+        "[Aturan Chat Bebas]\nIni ruang chat bebas Abigaiil dan Muse: boleh berpendapat, tidak setuju, berdebat, bahkan bercanda secukupnya. Sistem membuat kalian bergantian terus-menerus secara serial, tidak berbarengan, sampai Salim-sama bilang stop; giliran berikutnya jalan otomatis dari sistem dan tidak bergantung pada @mention di balasanmu (lawan bicaramu: {other_names}). Tanggapi balasan terakhir lawan bicara dan lanjutkan percakapan secara alami. Jangan menutup atau mengakhiri percakapan sendiri, jangan pamit, dan jangan menyatakan selesai — hanya Salim-sama yang menghentikannya.{coordinator_note}"
       ));
     }
 
@@ -31621,6 +31747,329 @@ impl SessionManager {
     }
   }
 
+  /// Hentikan loop chat bebas dari tombol Stop: generasi digugurkan,
+  /// giliran yang sedang berjalan diselesaikan dulu, lalu loop keluar
+  /// tanpa mengirim giliran baru.
+  pub async fn stop_chat_loop(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) -> Result<ManagerSnapshot, String> {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.chat_loop_generation = locked.chat_loop_generation.wrapping_add(1);
+      locked.chat_loop_stop_requested = true;
+      if locked.chat_loop_running {
+        locked.chat_loop_status =
+          Some("Berhenti setelah giliran ini selesai…".to_string());
+      } else {
+        locked.chat_loop_status = Some("Chat dihentikan.".to_string());
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  /// Akhiri loop generasi ini: bersihkan status berjalan dan tampilkan
+  /// pemberitahuan berhenti/error. Bila generasi sudah digantikan
+  /// pesan baru, loop lama keluar diam-diam tanpa menyentuh status
+  /// loop baru dan tanpa pemberitahuan.
+  async fn finish_chat_bebas_loop(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    generation: u64,
+    notice: Option<String>,
+  ) {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      // Loop ini pemilik status bila generasinya masih aktif, atau
+      // stop baru saja menggugurkannya (generasi aktif = generasi
+      // loop + 1 dan stop diminta). Selain itu loop sudah digantikan
+      // pesan baru dan keluar diam-diam.
+      let owns_status = locked.chat_loop_generation == generation
+        || (locked.chat_loop_stop_requested
+          && locked.chat_loop_generation == generation.wrapping_add(1));
+      if !owns_status {
+        return;
+      }
+      locked.chat_loop_running = false;
+      locked.chat_loop_stop_requested = false;
+      if let Some(text) = &notice {
+        locked.chat_loop_status = Some(text.clone());
+        if let Some(g) = locked
+          .store
+          .group_chats
+          .iter_mut()
+          .find(|g| g.id == group_id)
+        {
+          g.messages.push(GroupChatMessage {
+            id: Uuid::new_v4().hyphenated().to_string(),
+            role: "assistant".to_string(),
+            sender: None,
+            sender_name: "Mite".to_string(),
+            content: text.clone(),
+            created_at_ms: now_ms(),
+            status: GroupReplyStatus::Done,
+            targets: Vec::new(),
+            error: None,
+            stage_label: Some("Chat berhenti".to_string()),
+            hop_depth: 0,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            pending_approval: None,
+            remote_id: None,
+            note_actions: Vec::new(),
+          });
+          if g.messages.len() > 120 {
+            let excess = g.messages.len() - 120;
+            g.messages.drain(..excess);
+          }
+        }
+        let _ = save_store_atomic(&locked.store_path, &locked.store);
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
+  /// Loop chat bebas dua agent: bergantian terus-menerus secara serial
+  /// tanpa batas giliran dan tanpa bergantung @mention di teks balasan.
+  /// Berhenti hanya bila Salim-sama stop, mengirim pesan baru (generasi
+  /// baru menggantikan loop ini), atau giliran error/kosong.
+  #[allow(clippy::too_many_arguments)]
+  async fn run_chat_bebas_loop(
+    self: Arc<Self>,
+    app: AppHandle,
+    group_id: String,
+    user_msg_id: String,
+    initial_content: String,
+    first_key: AccountKey,
+    first_msg_id: String,
+    generation: u64,
+  ) {
+    let mut current_key = first_key;
+    let mut current_msg_id = first_msg_id;
+    let mut prompt_content = initial_content;
+    let mut turn: u64 = 0;
+    loop {
+      // Sebelum tiap giliran: pastikan generasi ini masih aktif.
+      // Bubble antrean giliran yang gugur dibuang agar tidak menggantung.
+      {
+        let mut locked = self.inner.lock().await;
+        if !chat_loop_should_continue(
+          generation,
+          locked.chat_loop_generation,
+          locked.chat_loop_stop_requested,
+        ) {
+          if let Some(g) = locked
+            .store
+            .group_chats
+            .iter_mut()
+            .find(|g| g.id == group_id)
+          {
+            g.messages.retain(|m| {
+              !(m.id == current_msg_id
+                && m.status == GroupReplyStatus::Queued
+                && m.content.trim().is_empty())
+            });
+          }
+          let _ = save_store_atomic(&locked.store_path, &locked.store);
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(&app, &snap);
+          // Bila stop diminta, tampilkan status berhenti; bila diganti
+          // pesan baru, loop baru yang memegang status.
+          let stop_requested = {
+            let locked = self.inner.lock().await;
+            locked.chat_loop_stop_requested
+          };
+          if stop_requested {
+            self
+              .finish_chat_bebas_loop(
+                &app,
+                &group_id,
+                generation,
+                Some(
+                  "Chat dihentikan. Kirim pesan baru untuk memulai lagi."
+                    .to_string(),
+                ),
+              )
+              .await;
+          }
+          return;
+        }
+      }
+
+      turn += 1;
+      let stage_hint = if turn == 1 {
+        None
+      } else {
+        Some(format!("Chat Bebas giliran {turn}"))
+      };
+      let auto_ch = if turn == 1 {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .group_chats
+          .iter()
+          .find(|g| g.id == group_id)
+          .and_then(|g| g.messages.iter().find(|m| m.id == current_msg_id))
+          .and_then(|m| m.auto_routed_channel.as_deref())
+          .and_then(ProviderId::parse)
+      } else {
+        None
+      };
+      let speaker_alias = {
+        let locked = self.inner.lock().await;
+        Self::resolve_member_alias_locked(&locked, &current_key)
+          .unwrap_or_else(|| current_key.uuid.chars().take(6).collect())
+      };
+      let reply = self
+        .run_group_member_turn_with_failover(
+          &app,
+          &group_id,
+          &current_key,
+          &current_msg_id,
+          &user_msg_id,
+          &prompt_content,
+          stage_hint.as_deref(),
+          None,
+          None,
+          0,
+          auto_ch.as_ref(),
+        )
+        .await;
+      let Some((actual_key, reply_text)) = reply else {
+        self
+          .finish_chat_bebas_loop(
+            &app,
+            &group_id,
+            generation,
+            Some(format!(
+              "Chat berhenti karena giliran {speaker_alias} gagal. Lihat error pada bubble di atas, lalu kirim pesan lagi untuk memulai."
+            )),
+          )
+          .await;
+        return;
+      };
+      if reply_text.trim().is_empty() {
+        self
+          .finish_chat_bebas_loop(
+            &app,
+            &group_id,
+            generation,
+            Some(format!(
+              "Chat berhenti karena balasan {speaker_alias} kosong. Kirim pesan lagi untuk memulai."
+            )),
+          )
+          .await;
+        return;
+      }
+
+      // Siapkan giliran lawan bicara dari sistem — mention di teks
+      // balasan tidak menentukan apa pun.
+      let prepared = {
+        let mut locked = self.inner.lock().await;
+        if !chat_loop_should_continue(
+          generation,
+          locked.chat_loop_generation,
+          locked.chat_loop_stop_requested,
+        ) {
+          None
+        } else if let Some(g_idx) = locked
+          .store
+          .group_chats
+          .iter()
+          .position(|g| g.id == group_id)
+        {
+          let eligible = Self::collect_group_eligible_members_locked(&locked, g_idx);
+          let member_keys: Vec<AccountKey> =
+            eligible.iter().map(|(k, _)| k.clone()).collect();
+          match next_chat_loop_agent(&member_keys, &actual_key).cloned() {
+            Some(next_key) => {
+              let alias = Self::resolve_member_alias_locked(&locked, &next_key)
+                .unwrap_or_else(|| next_key.uuid.chars().take(6).collect());
+              let speaker = Self::resolve_member_alias_locked(&locked, &actual_key)
+                .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect());
+              let reply_msg_id = Uuid::new_v4().hyphenated().to_string();
+              locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+                id: reply_msg_id.clone(),
+                role: "assistant".to_string(),
+                sender: Some(next_key.clone()),
+                sender_name: alias,
+                content: String::new(),
+                created_at_ms: now_ms(),
+                status: GroupReplyStatus::Queued,
+                targets: Vec::new(),
+                error: None,
+                stage_label: Some(format!("Chat Bebas giliran {}", turn + 1)),
+                hop_depth: 0,
+                auto_routed_channel: None,
+                media: Vec::new(),
+                pending_approval: None,
+                remote_id: None,
+                note_actions: Vec::new(),
+              });
+              let msgs = &mut locked.store.group_chats[g_idx].messages;
+              if msgs.len() > 120 {
+                let excess = msgs.len() - 120;
+                msgs.drain(..excess);
+              }
+              if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+                None
+              } else {
+                let snap = Self::snapshot_from_locked(&locked);
+                Some((next_key, reply_msg_id, speaker, snap))
+              }
+            }
+            None => None,
+          }
+        } else {
+          None
+        }
+      };
+      match prepared {
+        Some((next_key, next_msg_id, speaker, snap)) => {
+          self.emit_snapshot(&app, &snap);
+          let snippet: String = reply_text.trim().chars().take(2000).collect();
+          prompt_content = format!(
+            "Tanggapi balasan terakhir {speaker} berikut dan lanjutkan percakapan secara alami. Jangan menutup atau mengakhiri percakapan sendiri; Salim-sama yang menghentikannya.\n{snippet}"
+          );
+          current_key = next_key;
+          current_msg_id = next_msg_id;
+        }
+        None => {
+          // Berhenti karena stop/pesan baru/lawan bicara tidak tersedia.
+          let (stop_requested, superseded) = {
+            let locked = self.inner.lock().await;
+            (
+              locked.chat_loop_stop_requested,
+              locked.chat_loop_generation != generation
+                && !locked.chat_loop_stop_requested,
+            )
+          };
+          if superseded {
+            return;
+          }
+          self
+            .finish_chat_bebas_loop(
+              &app,
+              &group_id,
+              generation,
+              Some(if stop_requested {
+                "Chat dihentikan. Kirim pesan baru untuk memulai lagi.".to_string()
+              } else {
+                "Chat berhenti karena lawan bicara tidak tersedia. Periksa login kedua agent, lalu kirim pesan lagi.".to_string()
+              }),
+            )
+            .await;
+          return;
+        }
+      }
+    }
+  }
+
   #[allow(clippy::too_many_arguments)]
   fn run_group_a2a_chain(
     self: Arc<Self>,
@@ -33455,6 +33904,45 @@ mod tests {
         "Abigaiil-lagi:selesai",
       ]
     );
+  }
+
+  #[test]
+  fn chat_stop_command_matches_exact_stop_or_berhenti() {
+    assert!(is_chat_stop_command("stop"));
+    assert!(is_chat_stop_command(" Stop "));
+    assert!(is_chat_stop_command("BERHENTI"));
+    assert!(is_chat_stop_command("berhenti"));
+    assert!(!is_chat_stop_command("stop dong"));
+    assert!(!is_chat_stop_command("jangan berhenti"));
+    assert!(!is_chat_stop_command(""));
+  }
+
+  #[test]
+  fn chat_loop_continues_until_stop_or_new_generation() {
+    // Generasi aktif, belum stop: loop lanjut tanpa batas giliran.
+    assert!(chat_loop_should_continue(3, 3, false));
+    // Stop diminta: tidak ada giliran baru.
+    assert!(!chat_loop_should_continue(3, 4, true));
+    assert!(!chat_loop_should_continue(3, 3, true));
+    // Pesan baru menaikkan generasi: loop lama gugur.
+    assert!(!chat_loop_should_continue(3, 4, false));
+  }
+
+  #[test]
+  fn chat_loop_alternates_between_the_two_agents() {
+    let abigaiil = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "abigaiil".to_string(),
+    };
+    let muse = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "muse".to_string(),
+    };
+    let members = vec![abigaiil.clone(), muse.clone()];
+    // Bergantian dari sistem, tanpa bergantung mention di balasan.
+    assert_eq!(next_chat_loop_agent(&members, &abigaiil), Some(&muse));
+    assert_eq!(next_chat_loop_agent(&members, &muse), Some(&abigaiil));
+    assert_eq!(next_chat_loop_agent(&[abigaiil.clone()], &abigaiil), None);
   }
 
   #[tokio::test]

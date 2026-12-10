@@ -987,7 +987,7 @@ pub const CHAT_AGENTS: &[(&str, &str, &str)] = &[
   (MUSE_UUID, "Muse", "Agent chat bebas"),
 ];
 
-pub const CHAT_BEBAS_CONTEXT: &str = "Ruang chat bebas bersama Salim-sama, hanya berisi dua agent: Abigaiil dan Muse. Gunakan Bahasa Indonesia. Jawaban tidak boleh berbarengan: satu agent menjawab sampai selesai, barulah agent berikutnya menjawab dengan membaca balasan sebelumnya supaya nyambung. Urutan dan jumlah balasan bebas; agent boleh membalas lebih dari satu kali bila memang perlu. Tanpa @nama, keduanya menjawab berurutan. Dengan @Abigaiil atau @Muse, hanya agent itu yang menjawab. Bila ingin agent lain menanggapi, cantumkan @namanya; bila tidak perlu, jangan memanggilnya.";
+pub const CHAT_BEBAS_CONTEXT: &str = "Ruang chat bebas bersama Salim-sama, hanya berisi dua agent: Abigaiil dan Muse. Gunakan Bahasa Indonesia. Sistem membuat keduanya bergantian terus-menerus secara serial, tidak berbarengan, sampai Salim-sama bilang stop; giliran berikutnya jalan otomatis dari sistem dan tidak bergantung pada @mention di balasan agent. Satu agent menjawab sampai selesai, barulah agent berikutnya menjawab dengan membaca balasan terakhir supaya nyambung. @Abigaiil atau @Muse pada pesan Salim-sama menentukan siapa yang menjawab pertama, sesudah itu tetap bergantian berdua. Agent tidak boleh menutup atau mengakhiri percakapan sendiri; hanya Salim-sama yang menghentikannya.";
 
 fn chat_seed_account(uuid: &str, alias: &str) -> AccountRecord {
   AccountRecord {

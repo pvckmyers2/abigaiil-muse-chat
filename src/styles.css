@@ -4572,6 +4572,27 @@ body,
   line-height: 1.35;
 }
 
+.chat-loop-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 2px;
+}
+
+.chat-loop-status {
+  font-size: 12px;
+  color: var(--text-sub);
+  line-height: 1.35;
+}
+
+.chat-loop-stop-btn {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 6px 16px;
+  font-weight: 700;
+}
+
 .group-input-wrap {
   position: relative;
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stop-chat-loop"
+description = "Enables the stop_chat_loop command without any pre-configured scope."
+commands.allow = ["stop_chat_loop"]
+
+[[permission]]
+identifier = "deny-stop-chat-loop"
+description = "Denies the stop_chat_loop command without any pre-configured scope."
+commands.deny = ["stop_chat_loop"]

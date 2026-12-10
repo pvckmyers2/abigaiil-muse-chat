@@ -8306,7 +8306,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
 
   return `
     <div class="mobile-im-header wx-mob-header naz-home-header">
-      <div class="naz-head-text"><div class="naz-page-title">Mite</div><div class="naz-page-sub">Chat Bebas · serial, tidak berbarengan</div></div>
+      <div class="naz-head-text"><div class="naz-page-title">Mite</div><div class="naz-page-sub">Chat Bebas · bergantian sampai stop</div></div>
       <div class="mobile-im-header-actions">
         <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="${tHtml("快捷菜单")}" aria-label="${tHtml("快捷菜单")}">${ICON_PLUS}</button>
       </div>
@@ -11289,7 +11289,7 @@ function formatComposerHintText(
         : workflowMode === "a2a_relay"
           ? "A2A Relay (antre satu per satu, pengaman anti-putaran)"
           : workflowMode === "free_discussion"
-            ? "Chat Bebas (serial, tidak berbarengan)"
+            ? "Chat Bebas (bergantian sampai stop)"
             : "Paralel";
   const bubbleHint = nazBubbleReplyHint(replyName, modeLabel);
   if (bubbleHint) return bubbleHint;
@@ -11367,6 +11367,14 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 
   const workflowMode: GroupWorkflowMode = activeGroup.workflowMode ?? "parallel";
   const maxRelayHops = activeGroup.maxRelayHops ?? 2;
+  const chatLoopRunning = Boolean(state.chatLoopRunning);
+  const chatLoopStopRequested = Boolean(state.chatLoopStopRequested);
+  const chatLoopStatus = state.chatLoopStatus ?? "";
+  const chatLoopBarHtml = chatLoopRunning
+    ? `<div class="chat-loop-bar"><span class="chat-loop-status">${escapeHtml(chatLoopStatus || "Chat berjalan bergantian sampai dihentikan.")}</span><button id="group-stop-loop-btn" class="btn danger-outline chat-loop-stop-btn" type="button" ${chatLoopStopRequested ? "disabled" : ""}>${chatLoopStopRequested ? "Berhenti…" : "■ Stop"}</button></div>`
+    : chatLoopStatus
+      ? `<div class="chat-loop-bar stopped"><span class="chat-loop-status">${escapeHtml(chatLoopStatus)}</span></div>`
+      : "";
   const draftVal = groupDrafts[activeGroup.id] ?? "";
   // Chip mention/Otomatis sudah dihilangkan: bersihkan pilihan lama
   // agar tidak ada target tersembunyi yang tetap aktif.
@@ -11498,7 +11506,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       ? `
         <div class="group-empty-chat">
           <div class="group-empty-title">Chat Bebas siap</div>
-          <div class="group-empty-desc">Kirim pesan di bawah. Abigaiil dan Muse menjawab berurutan, tidak berbarengan. Pakai @Abigaiil atau @Muse untuk memanggil satu agent saja.</div>
+          <div class="group-empty-desc">Kirim pesan di bawah. Abigaiil dan Muse bergantian terus sampai Anda menekan Stop atau mengirim pesan “stop”. Pakai @Abigaiil atau @Muse untuk menentukan siapa yang menjawab pertama.</div>
         </div>
       `
       : visibleGroupMessages.length === 0
@@ -11884,7 +11892,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             ? `
           <div class="wx-composer-toolbar">
             <div class="wx-toolbar-left">
-              <span class="workflow-label">Chat Bebas · serial, tidak berbarengan</span>
+              <span class="workflow-label">Chat Bebas · bergantian sampai stop</span>
               ${commanderSelectHtml}
               ${
                 workflowMode === "a2a_relay" || workflowMode === "commander"
@@ -11914,7 +11922,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           `
             : `
         <div class="group-workflow-bar">
-          <span class="workflow-label">Chat Bebas · serial, tidak berbarengan</span>
+          <span class="workflow-label">Chat Bebas · bergantian sampai stop</span>
           ${commanderSelectHtml}
           ${workflowMode === "a2a_relay" || workflowMode === "commander" ? `
             <div class="workflow-hops-group">
@@ -11934,6 +11942,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           if (!br) return "";
           return `<div class="naz-reply-banner"><span>Membalas bubble <strong>@${escapeHtml(br.senderName)}</strong>: ${escapeHtml(br.preview)}</span><button class="naz-reply-cancel" data-naz-reply-cancel type="button" title="Batalkan balasan" aria-label="Batalkan balasan">×</button></div>`;
         })()}
+        ${chatLoopBarHtml}
         <div class="group-input-wrap">
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
           <div id="group-slash-menu" class="group-mention-menu slash-menu" hidden></div>
@@ -14047,6 +14056,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#group-send-btn")?.addEventListener("click", () => {
     void submitGroupMessage();
+  });
+
+  document.querySelector("#group-stop-loop-btn")?.addEventListener("click", () => {
+    void callCommand("stop_chat_loop", {});
   });
 
   document.querySelector("#theme-toggle-btn")?.addEventListener("click", () => {

@@ -2007,6 +2007,18 @@ async fn send_group_message(
 }
 
 #[tauri::command]
+async fn stop_chat_loop(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang bisa menghentikan chat".to_string());
+  }
+  mgr.stop_chat_loop(&app).await
+}
+
+#[tauri::command]
 async fn retry_group_message(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -2656,6 +2668,7 @@ pub fn run() {
       update_group_chat,
       delete_group_chat,
       send_group_message,
+      stop_chat_loop,
       retry_group_message,
       resolve_group_approval,
       load_cached_media,

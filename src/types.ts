@@ -542,6 +542,9 @@ export interface ManagerSnapshot {
   promptTemplates?: PromptTemplate[];
   notes?: NoteRecord[];
   selfHostedSyncStatus?: SelfHostedSyncStatus;
+  chatLoopRunning?: boolean;
+  chatLoopStopRequested?: boolean;
+  chatLoopStatus?: string | null;
 }
 
 export interface UpdateCheckResult {
