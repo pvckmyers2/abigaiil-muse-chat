@@ -18,7 +18,7 @@ export const indonesian: Readonly<Record<string, string>> = {
   "群": "Chat",
   "检查更新": "Periksa pembaruan",
   "更新": "Perbarui",
-  "Nazarick · AI 助手多账号工作台": "Abigaiil & Muse · Chat Bebas",
+  "Nazarick · AI 助手多账号工作台": "Mite · Chat Bebas",
   "主导航": "Navigasi utama",
   "消息与对话": "Pesan dan percakapan",
   "消息": "Pesan",

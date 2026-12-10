@@ -8306,7 +8306,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
 
   return `
     <div class="mobile-im-header wx-mob-header naz-home-header">
-      <div class="naz-head-text"><div class="naz-page-title">Abigaiil &amp; Muse</div><div class="naz-page-sub">Chat Bebas · serial, tidak berbarengan</div></div>
+      <div class="naz-head-text"><div class="naz-page-title">Mite</div><div class="naz-page-sub">Chat Bebas · serial, tidak berbarengan</div></div>
       <div class="mobile-im-header-actions">
         <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="${tHtml("快捷菜单")}" aria-label="${tHtml("快捷菜单")}">${ICON_PLUS}</button>
       </div>

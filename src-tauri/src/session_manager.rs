@@ -40,7 +40,7 @@ use tokio::sync::Mutex;
 use url::Url;
 use uuid::Uuid;
 
-pub const APP_TITLE: &str = "Abigaiil & Muse";
+pub const APP_TITLE: &str = "Mite";
 const MAX_GROUP_MEMBERS: usize = 30;
 /// Pengaman anti-putaran A2A Relay (bukan batas kuota): diskusi boleh
 /// berjalan sampai selesai, tetapi berhenti dan meminta keputusan
