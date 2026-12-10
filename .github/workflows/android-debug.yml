@@ -1,0 +1,72 @@
+name: Android Debug APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  android-debug:
+    name: Android debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      NDK_VERSION: 28.2.13676358
+      BUILD_TOOLS: 37.0.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Restore signing keystore
+        id: signing-keystore-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.android/abigaiil-muse.keystore
+          key: abigaiil-muse-signing-keystore-v1
+      - name: Create signing keystore if missing
+        if: steps.signing-keystore-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/abigaiil-muse.keystore" ]; then
+            keytool -genkeypair -v -keystore "$HOME/.android/abigaiil-muse.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+      - name: Save signing keystore
+        if: steps.signing-keystore-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.android/abigaiil-muse.keystore
+          key: abigaiil-muse-signing-keystore-v1
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "platforms;android-37.0" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - run: npm ci
+      - run: npm run build
+      - run: npm run tauri -- android init --ci --skip-targets-install
+      - name: Build optimized APK
+        run: |
+          npm run tauri -- android build --apk --target aarch64 --ci
+          UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | head -n 1)"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -p 4 "$UNSIGNED_APK" "$RUNNER_TEMP/abigaiil-muse-arm64-aligned.apk"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign --ks "$HOME/.android/abigaiil-muse.keystore" --ks-pass pass:android --key-pass pass:android --out "$RUNNER_TEMP/abigaiil-muse-arm64.apk" "$RUNNER_TEMP/abigaiil-muse-arm64-aligned.apk"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP/abigaiil-muse-arm64.apk"
+          ls -lh "$RUNNER_TEMP/abigaiil-muse-arm64.apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: abigaiil-muse-arm64-apk
+          path: ${{ runner.temp }}/abigaiil-muse-arm64.apk
+          if-no-files-found: error
